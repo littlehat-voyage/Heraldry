@@ -1,0 +1,54 @@
+name: Publish signed Heraldry
+on:
+  push:
+    branches: [main]
+    paths: ['release.json']
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency: heraldry-release
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify signature and reconstruct the signed ZIP
+        shell: bash
+        run: |
+          set -eu
+          node <<'JS'
+          const fs = require('node:fs'), crypto = require('node:crypto'), assert = require('node:assert/strict');
+          const data = JSON.parse(fs.readFileSync('release.json'));
+          const list = Buffer.from(data.manifest, 'base64');
+          const raw = Buffer.from('BCW6GJBvzQ9OJNXz08D/Qc740xFDIoT47UthTIPqMmjE35eob22T8rOBW3/xAtw0S7jz5rksGorSmDrS7xlrzsQ=', 'base64');
+          const key = crypto.createPublicKey({format:'jwk',key:{kty:'EC', crv:'P-256',x:raw.subarray(1,33).toString('base64url'),y:raw.subarray(33).toString('base64url')}});
+          assert(crypto.verify('sha256',list,{key,dsaEncoding:'ieee-p1363'},Buffer.from(data.signature,'base64')));
+          const m=JSON.parse(list);
+          assert.equal(m.id,'littlehat.heraldry');
+          assert.match(m.version,/^\d+\.\d+\.\d+$/);
+          assert.match(data.base,/^\d+\.\d+\.\d+$/);
+          assert.equal(m.file,'littlehat.heraldry-'+m.version+'.zip');
+          assert.match(m.sha256,/^[a-f0-9]{64}$/);
+          fs.writeFileSync('module-update.json',list);
+          fs.writeFileSync('module-update.json.sig',data.signature);
+          fs.writeFileSync('update.patch',Buffer.from(data.patch,'base64'));
+          JS
+          base=$(jq -r .base release.json)
+          file=$(jq -r .file module-update.json)
+          curl -fsSL --retry 3 "https://github.com/littlehat-voyage/Heraldry/releases/download/v$base/littlehat.heraldry-$base.zip" -o module.zip
+          git apply --binary --include=module.zip update.patch
+          mv module.zip "$file"
+          echo "$(jq -r .sha256 module-update.json)  $file" | sha256sum -c
+      - name: Publish verified files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          v=$(jq -r .version module-update.json)
+          file=$(jq -r .file module-update.json)
+          jq -r .notes module-update.json > notes.txt
+          test "$(gh release view --json tagName --jq .tagName)" = "v$(jq -r .base release.json)"
+          gh release create "v$v" --target "$GITHUB_SHA" --title "Heraldry $v" --notes-file notes.txt --latest "$file" module-update.json module-update.json.sig
